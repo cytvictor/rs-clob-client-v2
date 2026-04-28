@@ -379,6 +379,12 @@ pub struct Config {
     /// Default builder code inherited by orders built via [`Client::limit_order`] or
     /// [`Client::market_order`] when not set on the order itself.
     builder_code: Option<B256>,
+    /// Skip TLS certificate verification.
+    #[builder(default)]
+    danger_accept_invalid_certs: bool,
+    /// DNS resolve override: (hostname, SocketAddr) pairs.
+    #[builder(default)]
+    resolve_overrides: Vec<(String, std::net::SocketAddr)>,
     #[cfg(feature = "heartbeats")]
     #[builder(default = Duration::from_secs(5))]
     /// How often the [`Client`] will automatically submit heartbeats. The default is five (5) seconds.
@@ -391,6 +397,8 @@ impl Default for Config {
             use_server_time: false,
             geoblock_host: None,
             builder_code: None,
+            danger_accept_invalid_certs: false,
+            resolve_overrides: Vec::new(),
             #[cfg(feature = "heartbeats")]
             heartbeat_interval: Duration::from_secs(5),
         }
@@ -1429,7 +1437,14 @@ impl Client<Unauthenticated> {
         headers.insert("Connection", HeaderValue::from_static("keep-alive"));
         headers.insert("Content-Type", HeaderValue::from_static("application/json"));
 
-        let client = ReqwestClient::builder().default_headers(headers).build()?;
+        let mut builder = ReqwestClient::builder().default_headers(headers);
+        if config.danger_accept_invalid_certs {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        for (host, addr) in &config.resolve_overrides {
+            builder = builder.resolve(host, *addr);
+        }
+        let client = builder.build()?;
 
         let geoblock_host = Url::parse(
             config
