@@ -23,6 +23,9 @@ use crate::types::{Address, Decimal};
 
 /// Maximum number of decimal places for `size`
 pub(crate) const LOT_SIZE_SCALE: u32 = 2;
+/// Market-order API precision caps enforced server-side.
+const MARKET_MAKER_SCALE: u32 = 2;
+const MARKET_TAKER_SCALE: u32 = 4;
 
 /// Placeholder type for compile-time checks on limit order builders
 #[non_exhaustive]
@@ -582,16 +585,19 @@ impl<K: AuthKind> OrderBuilder<Market, K> {
 
         let (taker_amount, maker_amount) = match (side, amount.0) {
             (Side::Buy, AmountInner::Usdc(_)) => {
-                let shares = (raw_amount / price).trunc_with_scale(decimals + LOT_SIZE_SCALE);
-                (shares, raw_amount)
+                let maker = raw_amount.trunc_with_scale(MARKET_MAKER_SCALE);
+                let taker = (maker / price).trunc_with_scale(MARKET_TAKER_SCALE);
+                (taker, maker)
             }
             (Side::Buy, AmountInner::Shares(_)) => {
-                let usdc = (raw_amount * price).trunc_with_scale(decimals + LOT_SIZE_SCALE);
-                (raw_amount, usdc)
+                let taker = raw_amount.trunc_with_scale(MARKET_TAKER_SCALE);
+                let maker = (taker * price).trunc_with_scale(MARKET_MAKER_SCALE);
+                (taker, maker)
             }
             (Side::Sell, AmountInner::Shares(_)) => {
-                let usdc = (raw_amount * price).trunc_with_scale(decimals + LOT_SIZE_SCALE);
-                (usdc, raw_amount)
+                let maker = raw_amount.trunc_with_scale(MARKET_TAKER_SCALE);
+                let taker = (maker * price).trunc_with_scale(MARKET_MAKER_SCALE);
+                (taker, maker)
             }
             (Side::Sell, AmountInner::Usdc(_)) => {
                 return Err(Error::validation(
