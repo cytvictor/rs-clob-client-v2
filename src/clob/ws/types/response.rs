@@ -533,6 +533,10 @@ pub fn parse_if_interested(
                             error = %err,
                             "Skipping unknown/invalid WS event in batch"
                         );
+                        #[cfg(not(feature = "tracing"))]
+                        {
+                            let _ = err;
+                        }
                     })
                     .ok()
             })
