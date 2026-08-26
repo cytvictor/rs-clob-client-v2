@@ -109,7 +109,7 @@ fn bench_order_signing(c: &mut Criterion) {
             .expect("build succeeds")
     });
 
-    group.bench_function("limit_order", |b| {
+    group.bench_function("limit_order_async_k256", |b| {
         b.iter(|| {
             runtime.block_on(async {
                 std::hint::black_box(
@@ -119,6 +119,16 @@ fn bench_order_signing(c: &mut Criterion) {
                         .expect("sign succeeds"),
                 )
             })
+        });
+    });
+
+    group.bench_function("limit_order_sync_k256", |b| {
+        b.iter(|| {
+            std::hint::black_box(
+                client
+                    .sign_sync(&signer, signable_order.clone())
+                    .expect("sign succeeds"),
+            )
         });
     });
 

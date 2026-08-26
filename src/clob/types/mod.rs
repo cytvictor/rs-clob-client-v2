@@ -1,6 +1,9 @@
 use std::fmt;
 
-use alloy::primitives::{B256, Signature, U256};
+use std::sync::OnceLock;
+
+use alloy::primitives::{Address, B256, Signature, U256, keccak256};
+use alloy::sol_types::SolStruct as _;
 use bon::Builder;
 use rust_decimal_macros::dec;
 use serde::ser::{Error as _, SerializeStruct as _};
@@ -805,6 +808,100 @@ struct OrderV1WithSignature<'order> {
     signature: String,
 }
 
+fn write_u256(slot: &mut [u8], value: U256) {
+    slot.copy_from_slice(&value.to_be_bytes::<32>());
+}
+
+fn write_addr(slot: &mut [u8], value: Address) {
+    slot[..12].fill(0);
+    slot[12..].copy_from_slice(value.as_slice());
+}
+
+fn write_u8(slot: &mut [u8], value: u8) {
+    slot[..31].fill(0);
+    slot[31] = value;
+}
+
+fn order_v2_typehash() -> B256 {
+    static HASH: OnceLock<B256> = OnceLock::new();
+    *HASH.get_or_init(|| keccak256(OrderV2::eip712_encode_type().as_bytes()))
+}
+
+fn order_v1_typehash() -> B256 {
+    static HASH: OnceLock<B256> = OnceLock::new();
+    *HASH.get_or_init(|| keccak256(OrderV1::eip712_encode_type().as_bytes()))
+}
+
+/// Stack-allocated EIP-712 `hashStruct` for a V2 order (no `Vec` from alloy encode).
+pub(crate) fn hash_order_v2(order: &OrderV2) -> B256 {
+    let mut buf = [0_u8; 32 + 11 * 32];
+    buf[..32].copy_from_slice(order_v2_typehash().as_slice());
+    let mut off = 32;
+    write_u256(&mut buf[off..off + 32], order.salt);
+    off += 32;
+    write_addr(&mut buf[off..off + 32], order.maker);
+    off += 32;
+    write_addr(&mut buf[off..off + 32], order.signer);
+    off += 32;
+    write_u256(&mut buf[off..off + 32], order.tokenId);
+    off += 32;
+    write_u256(&mut buf[off..off + 32], order.makerAmount);
+    off += 32;
+    write_u256(&mut buf[off..off + 32], order.takerAmount);
+    off += 32;
+    write_u8(&mut buf[off..off + 32], order.side);
+    off += 32;
+    write_u8(&mut buf[off..off + 32], order.signatureType);
+    off += 32;
+    write_u256(&mut buf[off..off + 32], order.timestamp);
+    off += 32;
+    buf[off..off + 32].copy_from_slice(order.metadata.as_slice());
+    off += 32;
+    buf[off..off + 32].copy_from_slice(order.builder.as_slice());
+    keccak256(buf)
+}
+
+/// Stack-allocated EIP-712 `hashStruct` for a V1 order.
+pub(crate) fn hash_order_v1(order: &OrderV1) -> B256 {
+    let mut buf = [0_u8; 32 + 12 * 32];
+    buf[..32].copy_from_slice(order_v1_typehash().as_slice());
+    let mut off = 32;
+    write_u256(&mut buf[off..off + 32], order.salt);
+    off += 32;
+    write_addr(&mut buf[off..off + 32], order.maker);
+    off += 32;
+    write_addr(&mut buf[off..off + 32], order.signer);
+    off += 32;
+    write_addr(&mut buf[off..off + 32], order.taker);
+    off += 32;
+    write_u256(&mut buf[off..off + 32], order.tokenId);
+    off += 32;
+    write_u256(&mut buf[off..off + 32], order.makerAmount);
+    off += 32;
+    write_u256(&mut buf[off..off + 32], order.takerAmount);
+    off += 32;
+    write_u256(&mut buf[off..off + 32], order.expiration);
+    off += 32;
+    write_u256(&mut buf[off..off + 32], order.nonce);
+    off += 32;
+    write_u256(&mut buf[off..off + 32], order.feeRateBps);
+    off += 32;
+    write_u8(&mut buf[off..off + 32], order.side);
+    off += 32;
+    write_u8(&mut buf[off..off + 32], order.signatureType);
+    keccak256(buf)
+}
+
+/// `keccak256("\x19\x01" ‖ domainSeparator ‖ structHash)`.
+pub(crate) fn eip712_digest(domain_separator: B256, struct_hash: B256) -> B256 {
+    let mut digest_input = [0_u8; 66];
+    digest_input[0] = 0x19;
+    digest_input[1] = 0x01;
+    digest_input[2..34].copy_from_slice(domain_separator.as_slice());
+    digest_input[34..66].copy_from_slice(struct_hash.as_slice());
+    keccak256(digest_input)
+}
+
 // The CLOB expects the signature folded into the inner `order` object. Shape differs
 // between V1 and V2; the outer wrapper (order / orderType / owner / postOnly / deferExec)
 // is identical.
@@ -1105,5 +1202,55 @@ mod tests {
             .expect("order object");
 
         assert_eq!(order_obj["signature"], "0xwrapped");
+    }
+
+    #[test]
+    fn fast_eip712_struct_hash_matches_alloy() {
+        use alloy::dyn_abi::Eip712Domain;
+        use alloy::primitives::{address, b256};
+        use alloy::sol_types::SolStruct as _;
+
+        let v2 = OrderV2 {
+            salt: U256::from(1_u64),
+            maker: address!("0x1111111111111111111111111111111111111111"),
+            signer: address!("0x2222222222222222222222222222222222222222"),
+            tokenId: U256::from(3_u64),
+            makerAmount: U256::from(4_u64),
+            takerAmount: U256::from(5_u64),
+            side: 0,
+            signatureType: 0,
+            timestamp: U256::from(6_u64),
+            metadata: b256!("0x0101010101010101010101010101010101010101010101010101010101010101"),
+            builder: B256::ZERO,
+        };
+        assert_eq!(hash_order_v2(&v2), v2.eip712_hash_struct());
+
+        let v1 = OrderV1 {
+            salt: U256::from(1_u64),
+            maker: address!("0x1111111111111111111111111111111111111111"),
+            signer: address!("0x2222222222222222222222222222222222222222"),
+            taker: Address::ZERO,
+            tokenId: U256::from(3_u64),
+            makerAmount: U256::from(4_u64),
+            takerAmount: U256::from(5_u64),
+            expiration: U256::from(7_u64),
+            nonce: U256::ZERO,
+            feeRateBps: U256::from(10_u64),
+            side: 1,
+            signatureType: 2,
+        };
+        assert_eq!(hash_order_v1(&v1), v1.eip712_hash_struct());
+
+        let domain = Eip712Domain {
+            name: Some(std::borrow::Cow::Borrowed("Polymarket CTF Exchange")),
+            version: Some(std::borrow::Cow::Borrowed("2")),
+            chain_id: Some(U256::from(137_u64)),
+            verifying_contract: Some(address!("0x3333333333333333333333333333333333333333")),
+            ..Eip712Domain::default()
+        };
+        assert_eq!(
+            eip712_digest(domain.hash_struct(), hash_order_v2(&v2)),
+            v2.eip712_signing_hash(&domain)
+        );
     }
 }

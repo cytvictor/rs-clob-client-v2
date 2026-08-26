@@ -2,6 +2,8 @@
 /// The [`Signer`] trait from alloy for signing operations.
 /// Implement this trait or use provided signers like [`LocalSigner`] or AWS KMS signers.
 pub use alloy::signers::Signer;
+/// Synchronous signer trait. Local keys should use this on the order hot path.
+pub use alloy::signers::SignerSync;
 /// Local wallet signer for signing with a private key.
 /// This is the most common signer implementation.
 pub use alloy::signers::local::LocalSigner;

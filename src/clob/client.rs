@@ -1,13 +1,13 @@
 use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Signature, U256, keccak256};
-use alloy::signers::Signer;
+use alloy::signers::{Signer, SignerSync};
 use alloy::sol_types::SolStruct as _;
 use alloy::sol_types::SolValue as _;
 use async_stream::try_stream;
@@ -55,7 +55,7 @@ use crate::clob::types::{
 };
 use crate::clob::types::{
     Amount, OrderPayload, OrderSignature, OrderType, Side, SignableOrder, SignatureType,
-    SignedOrder, TickSize, TradeStatusType,
+    SignedOrder, TickSize, TradeStatusType, eip712_digest, hash_order_v1, hash_order_v2,
 };
 use crate::error::{Error, Kind as ErrorKind, Synchronization};
 use crate::types::{Address, B256, Decimal};
@@ -122,6 +122,80 @@ fn signature_hex_no_prefix(signature: &Signature) -> String {
         .strip_prefix("0x")
         .unwrap_or(&signature)
         .to_owned()
+}
+
+enum OrderDigest {
+    Ecdsa(B256),
+    Poly1271 {
+        digest: B256,
+        app_domain_separator: B256,
+        contents_hash: B256,
+    },
+}
+
+fn cached_domain_separator(chain_id: u64, version: u8, exchange: Address) -> B256 {
+    static CACHE: OnceLock<DashMap<(u64, u8, Address), B256>> = OnceLock::new();
+    let cache = CACHE.get_or_init(DashMap::new);
+    let key = (chain_id, version, exchange);
+    if let Some(hit) = cache.get(&key) {
+        return *hit;
+    }
+    let domain = Eip712Domain {
+        name: ORDER_NAME,
+        version: if version == 2 { VERSION_V2 } else { VERSION_V1 },
+        chain_id: Some(U256::from(chain_id)),
+        verifying_contract: Some(exchange),
+        ..Eip712Domain::default()
+    };
+    let sep = domain.hash_struct();
+    cache.insert(key, sep);
+    sep
+}
+
+fn poly1271_digest(
+    order: &crate::clob::types::OrderV2,
+    app_domain: &Eip712Domain,
+    chain_id: u64,
+) -> OrderDigest {
+    let contents_hash = order.eip712_hash_struct();
+    let app_domain_separator = app_domain.hash_struct();
+
+    let typed_data_sign_struct_hash = keccak256(
+        (
+            keccak256(SOLADY_TYPE_STRING.as_bytes()),
+            contents_hash,
+            keccak256(DEPOSIT_WALLET_NAME.as_bytes()),
+            keccak256(DEPOSIT_WALLET_VERSION.as_bytes()),
+            U256::from(chain_id),
+            order.signer,
+            B256::ZERO,
+        )
+            .abi_encode(),
+    );
+
+    let digest = eip712_digest(app_domain_separator, typed_data_sign_struct_hash);
+    OrderDigest::Poly1271 {
+        digest,
+        app_domain_separator,
+        contents_hash,
+    }
+}
+
+fn wrap_poly1271_signature(
+    inner_signature: Signature,
+    app_domain_separator: B256,
+    contents_hash: B256,
+) -> OrderSignature {
+    let mut wrapped = String::with_capacity(2 + 130 + 64 + 64 + (ORDER_TYPE_STRING.len() * 2) + 4);
+    wrapped.push_str("0x");
+    wrapped.push_str(&signature_hex_no_prefix(&inner_signature));
+    push_hex(&mut wrapped, app_domain_separator.as_slice());
+    push_hex(&mut wrapped, contents_hash.as_slice());
+    push_hex(&mut wrapped, ORDER_TYPE_STRING.as_bytes());
+    let contents_type_len =
+        u16::try_from(ORDER_TYPE_STRING.len()).expect("order type string length fits in u16");
+    push_hex(&mut wrapped, &contents_type_len.to_be_bytes());
+    OrderSignature::Wrapped(wrapped)
 }
 
 /// The type used to build a request to authenticate the inner [`Client<Unauthorized>`]. Calling
@@ -1750,6 +1824,10 @@ impl<K: Kind> Client<Authenticated<K>> {
     /// The EIP-712 domain and verifying contract are selected from the order's version:
     /// V2 orders sign against `exchange_v2` with domain version `"2"`; V1 orders sign
     /// against the legacy `exchange` (or neg-risk variant) with domain version `"1"`.
+    ///
+    /// Local-key callers that care about microseconds should use [`Self::sign_sync`]
+    /// with a [`crate::auth::Secp256k1Signer`] instead. This async path still
+    /// boxes a future even when the signer is local.
     #[expect(
         clippy::missing_panics_doc,
         reason = "No need to publicly document as we are guarded by the typestate pattern. \
@@ -1773,46 +1851,17 @@ impl<K: Kind> Client<Authenticated<K>> {
             OrderPayload::V1(p) => p.order.tokenId,
             OrderPayload::V2(p) => p.order.tokenId,
         };
-        let neg_risk = self.neg_risk(token_id).await?.neg_risk;
-        let config = contract_config(chain_id, neg_risk)
-            .ok_or(Error::missing_contract_config(chain_id, neg_risk))?;
-
-        let signature = match &payload {
-            OrderPayload::V2(p) => {
-                let exchange = config.exchange_v2.ok_or_else(|| {
-                    Error::validation(format!(
-                        "No V2 exchange contract configured for chain_id={chain_id}, neg_risk={neg_risk}"
-                    ))
-                })?;
-                let domain = Eip712Domain {
-                    name: ORDER_NAME,
-                    version: VERSION_V2,
-                    chain_id: Some(U256::from(chain_id)),
-                    verifying_contract: Some(exchange),
-                    ..Eip712Domain::default()
-                };
-                if p.order.signatureType == SignatureType::Poly1271 as u8 {
-                    self.sign_poly1271_order(signer, &p.order, &domain, chain_id)
-                        .await?
-                } else {
-                    signer
-                        .sign_hash(&p.order.eip712_signing_hash(&domain))
-                        .await?
-                        .into()
-                }
-            }
-            OrderPayload::V1(p) => {
-                let domain = Eip712Domain {
-                    name: ORDER_NAME,
-                    version: VERSION_V1,
-                    chain_id: Some(U256::from(chain_id)),
-                    verifying_contract: Some(config.exchange),
-                    ..Eip712Domain::default()
-                };
-                signer
-                    .sign_hash(&p.order.eip712_signing_hash(&domain))
-                    .await?
-                    .into()
+        let _ = self.neg_risk(token_id).await?;
+        let digest = self.order_digest(&payload, chain_id)?;
+        let signature = match digest {
+            OrderDigest::Ecdsa(hash) => signer.sign_hash(&hash).await?.into(),
+            OrderDigest::Poly1271 {
+                digest,
+                app_domain_separator,
+                contents_hash,
+            } => {
+                let inner = signer.sign_hash(&digest).await?;
+                wrap_poly1271_signature(inner, app_domain_separator, contents_hash)
             }
         };
 
@@ -1826,49 +1875,95 @@ impl<K: Kind> Client<Authenticated<K>> {
         })
     }
 
-    async fn sign_poly1271_order<S: Signer>(
+    /// Synchronous counterpart of [`Self::sign`] for local keys.
+    ///
+    /// Requires `neg_risk` to already be cached (`set_neg_risk` or a prior
+    /// [`Self::neg_risk`] / `sign` call). The trading hot path warms this cache
+    /// so the sign step does not touch the network or the async runtime.
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "No need to publicly document as we are guarded by the typestate pattern. \
+        We cannot call `sign_sync` without first calling `authenticate`"
+    )]
+    pub fn sign_sync<S: SignerSync>(
         &self,
         signer: &S,
-        order: &crate::clob::types::OrderV2,
-        app_domain: &Eip712Domain,
-        chain_id: u64,
-    ) -> Result<OrderSignature> {
-        let contents_hash = order.eip712_hash_struct();
-        let app_domain_separator = app_domain.hash_struct();
-
-        let typed_data_sign_struct_hash = keccak256(
-            (
-                keccak256(SOLADY_TYPE_STRING.as_bytes()),
+        SignableOrder {
+            payload,
+            order_type,
+            post_only,
+            defer_exec,
+        }: SignableOrder,
+    ) -> Result<SignedOrder> {
+        let chain_id = signer
+            .chain_id_sync()
+            .expect("Validated not none in `authenticate`");
+        let digest = self.order_digest(&payload, chain_id)?;
+        let signature = match digest {
+            OrderDigest::Ecdsa(hash) => signer.sign_hash_sync(&hash)?.into(),
+            OrderDigest::Poly1271 {
+                digest,
+                app_domain_separator,
                 contents_hash,
-                keccak256(DEPOSIT_WALLET_NAME.as_bytes()),
-                keccak256(DEPOSIT_WALLET_VERSION.as_bytes()),
-                U256::from(chain_id),
-                order.signer,
-                B256::ZERO,
-            )
-                .abi_encode(),
-        );
+            } => {
+                let inner = signer.sign_hash_sync(&digest)?;
+                wrap_poly1271_signature(inner, app_domain_separator, contents_hash)
+            }
+        };
 
-        let mut digest_input = [0_u8; 66];
-        digest_input[0] = 0x19;
-        digest_input[1] = 0x01;
-        digest_input[2..34].copy_from_slice(app_domain_separator.as_slice());
-        digest_input[34..66].copy_from_slice(typed_data_sign_struct_hash.as_slice());
-        let digest = keccak256(digest_input);
+        Ok(SignedOrder {
+            payload,
+            signature,
+            order_type,
+            owner: self.state().credentials.key,
+            post_only,
+            defer_exec,
+        })
+    }
 
-        let inner_signature = signer.sign_hash(&digest).await?;
-        let mut wrapped =
-            String::with_capacity(2 + 130 + 64 + 64 + (ORDER_TYPE_STRING.len() * 2) + 4);
-        wrapped.push_str("0x");
-        wrapped.push_str(&signature_hex_no_prefix(&inner_signature));
-        push_hex(&mut wrapped, app_domain_separator.as_slice());
-        push_hex(&mut wrapped, contents_hash.as_slice());
-        push_hex(&mut wrapped, ORDER_TYPE_STRING.as_bytes());
-        let contents_type_len =
-            u16::try_from(ORDER_TYPE_STRING.len()).expect("order type string length fits in u16");
-        push_hex(&mut wrapped, &contents_type_len.to_be_bytes());
+    fn order_digest(&self, payload: &OrderPayload, chain_id: u64) -> Result<OrderDigest> {
+        let token_id = match payload {
+            OrderPayload::V1(p) => p.order.tokenId,
+            OrderPayload::V2(p) => p.order.tokenId,
+        };
+        let neg_risk = *self.inner.neg_risk.get(&token_id).ok_or_else(|| {
+            Error::validation("neg_risk cache miss; call neg_risk() or set_neg_risk() first")
+        })?;
+        let config = contract_config(chain_id, neg_risk)
+            .ok_or(Error::missing_contract_config(chain_id, neg_risk))?;
 
-        Ok(OrderSignature::Wrapped(wrapped))
+        match payload {
+            OrderPayload::V2(p) => {
+                let exchange = config.exchange_v2.ok_or_else(|| {
+                    Error::validation(format!(
+                        "No V2 exchange contract configured for chain_id={chain_id}, neg_risk={neg_risk}"
+                    ))
+                })?;
+                let domain_sep = cached_domain_separator(chain_id, 2, exchange);
+                if p.order.signatureType == SignatureType::Poly1271 as u8 {
+                    let domain = Eip712Domain {
+                        name: ORDER_NAME,
+                        version: VERSION_V2,
+                        chain_id: Some(U256::from(chain_id)),
+                        verifying_contract: Some(exchange),
+                        ..Eip712Domain::default()
+                    };
+                    Ok(poly1271_digest(&p.order, &domain, chain_id))
+                } else {
+                    Ok(OrderDigest::Ecdsa(eip712_digest(
+                        domain_sep,
+                        hash_order_v2(&p.order),
+                    )))
+                }
+            }
+            OrderPayload::V1(p) => {
+                let domain_sep = cached_domain_separator(chain_id, 1, config.exchange);
+                Ok(OrderDigest::Ecdsa(eip712_digest(
+                    domain_sep,
+                    hash_order_v1(&p.order),
+                )))
+            }
+        }
     }
 
     /// Posts a signed order to the orderbook.
